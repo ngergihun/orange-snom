@@ -17,32 +17,26 @@ from orangecontrib.spectroscopy.widgets.gui import (
     lineEditUpdateWhenFinished,
     round_virtual_pixels,
 )
-from orangecontrib.spectroscopy.widgets.preprocessors.utils import BaseEditorOrange
 
 from orangecontrib.snom.preprocess.ifg_baseline import (
     InterferogramBaseline,
     detect_jumps,
     estimate_burst_region,
 )
+from orangecontrib.snom.widgets.preprocessors.ifg_utils import (
+    InterferogramEditor,
+    curves_to_single,
+    parse_positions,
+    position_line,
+)
 from orangecontrib.snom.widgets.preprocessors.registry import (
     preprocess_interferogram_editors,
 )
 
 DEFAULT_SMOOTHNESS = 1e4
-JUMP_COLOR = (0, 90, 200)
 
 
-def parse_jumps(text):
-    try:
-        jumps = [float(a) for a in text.replace(",", " ").split()]
-    except ValueError:
-        jumps = [np.nan]
-    if not np.all(np.isfinite(jumps)):
-        raise PreprocessException("Jumps should be numbers separated by commas.")
-    return jumps
-
-
-class InterferogramBaselineEditor(BaseEditorOrange):
+class InterferogramBaselineEditor(InterferogramEditor):
     """
     Baseline subtraction that leaves out the centerburst.
     """
@@ -50,7 +44,7 @@ class InterferogramBaselineEditor(BaseEditorOrange):
     name = "Baseline Correction"
     qualname = "orangecontrib.snom.interferogram_baseline"
 
-    class Information(BaseEditorOrange.Information):
+    class Information(InterferogramEditor.Information):
         no_jumps = Msg("No jumps were detected. The list was not changed.")
 
     def __init__(self, parent=None, **kwargs):
@@ -132,7 +126,6 @@ class InterferogramBaselineEditor(BaseEditorOrange):
         self.baseline_curve.setPen(pg.mkPen(color=QColor(Qt.red), width=2.0))
         self.baseline_curve.setZValue(10)
 
-        self.preview_data = None
         self.activated = False  # the user is working with this editor
 
     def _lines(self):
@@ -144,57 +137,37 @@ class InterferogramBaselineEditor(BaseEditorOrange):
         self._show_lines()
         self._show_baseline()
 
-    def _set_marking(self, item, visible):
-        curveplot = self.parent_widget.curveplot
-        if visible and not curveplot.in_markings(item):
-            curveplot.add_marking(item)
-        elif not visible and curveplot.in_markings(item):
-            curveplot.remove_marking(item)
-
-    def _input_is_shown(self):
-        """The upper plot shows the data that is the input to this preprocessor."""
-        return (
-            self.preview_data is not None
-            and self.parent_widget.curveplot.data is self.preview_data
-        )
+    def show_markings(self):
+        if not self.parent_widget.curveplot.in_markings(self.low_line):
+            self.activated = False  # another editor took over
+        self._show_lines()
+        self._show_baseline()
 
     def _show_lines(self):
         for line in self._lines():
             line.report = self.parent_widget.curveplot
-            self._set_marking(line, self.activated or self._input_is_shown())
+            self.set_marking(line, self.activated or self.input_is_shown())
         self._show_jump_lines()
 
     def _show_jump_lines(self):
         for line in self.jump_lines:
-            self._set_marking(line, False)
+            self.set_marking(line, False)
         self.jump_lines = []
-        if not (self.activated or self._input_is_shown()):
+        if not (self.activated or self.input_is_shown()):
             return
         try:
-            jumps = parse_jumps(self.jumps)
+            jumps = parse_positions(self.jumps, "Jumps")
         except PreprocessException:
             return  # the error is already shown by the preview
         for jump in jumps:
-            line = pg.InfiniteLine(
-                pos=jump,
-                angle=90,
-                movable=False,
-                pen=pg.mkPen(color=JUMP_COLOR, width=2, style=Qt.DashLine),
-                label="Jump",
-                labelOpts={
-                    "color": JUMP_COLOR,
-                    "position": 0.8,
-                    "rotateAxis": (-1, 0),
-                    "anchors": [(0.5, 1), (0.5, 1)],  # to the right of the line
-                },
-            )
+            line = position_line(jump, label="Jump")
             self.jump_lines.append(line)
-            self._set_marking(line, True)
+            self.set_marking(line, True)
 
     def _show_baseline(self):
-        x, y = self._baseline_curve_data() if self._input_is_shown() else ([], [])
+        x, y = self._baseline_curve_data() if self.input_is_shown() else ([], [])
         self.baseline_curve.setData(x=x, y=y)
-        self._set_marking(self.baseline_curve, len(x) > 0)
+        self.set_marking(self.baseline_curve, len(x) > 0)
 
     def _baseline_curve_data(self):
         params = self.parameters()
@@ -204,21 +177,7 @@ class InterferogramBaselineEditor(BaseEditorOrange):
             )
         except PreprocessException:
             return [], []  # the error is already shown by the preview
-        x = getx(baselines)
-        xsind = np.argsort(x)
-        separator = np.full((len(baselines), 1), np.nan)
-        y = np.hstack((baselines.X[:, xsind], separator))
-        x = np.tile(np.append(x[xsind], np.nan), len(baselines))
-        return x, y.ravel()
-
-    def update_preview_markings(self):
-        """Called by the widget after the plots were updated."""
-        if self.parent_widget.data is None:
-            self._set_data(None)
-        if not self.parent_widget.curveplot.in_markings(self.low_line):
-            self.activated = False  # another editor took over
-        self._show_lines()
-        self._show_baseline()
+        return curves_to_single(getx(baselines), baselines.X)
 
     def setParameters(self, params):
         self.low = params.get("low", None)
@@ -240,7 +199,7 @@ class InterferogramBaselineEditor(BaseEditorOrange):
             low=floatornone(params.get("low", None)),
             high=floatornone(params.get("high", None)),
             smoothness=float(params.get("smoothness", DEFAULT_SMOOTHNESS)),
-            jumps=parse_jumps(params.get("jumps", "")),
+            jumps=parse_positions(params.get("jumps", ""), "Jumps"),
             **kwargs,
         )
 
@@ -265,13 +224,10 @@ class InterferogramBaselineEditor(BaseEditorOrange):
         self.activateOptions()
         self.edited.emit()
 
-    def _set_data(self, data):
-        self.preview_data = data
+    def set_preview_data(self, data):
+        super().set_preview_data(data)
         self.detect_button.setEnabled(data is not None)
         self.Information.no_jumps.clear()
-
-    def set_preview_data(self, data):
-        self._set_data(data)
         if data is None or (self.low is not None and self.high is not None):
             return
         x = getx(data)

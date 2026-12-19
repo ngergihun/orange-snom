@@ -3,6 +3,7 @@ import numpy as np
 from Orange.data import Domain, Table
 from Orange.preprocess.preprocess import Preprocess
 from Orange.widgets.tests.base import WidgetTest
+from Orange.widgets.tests.utils import simulate
 from orangewidget.workflow.discovery import widget_desc_from_module
 
 from orangecontrib.spectroscopy.tests import spectral_preprocess
@@ -23,10 +24,15 @@ from orangecontrib.snom.widgets.owpreprocessinterferograms import (
 from orangecontrib.snom.widgets.preprocessors.ifg_baseline import (
     InterferogramBaselineEditor,
 )
+from orangecontrib.snom.widgets.preprocessors.ifg_dropouts import (
+    DropoutCorrectionEditor,
+)
 from orangecontrib.snom.widgets.preprocessors.registry import (
     preprocess_interferogram_editors,
 )
+from orangecontrib.snom.preprocess.ifg_dropouts import DropoutCorrection
 from orangecontrib.snom.tests.test_ifg_baseline import simulated_ifgs
+from orangecontrib.snom.tests.test_ifg_dropouts import add_dropout, simulated_map
 
 
 class TestOWPreprocessInterferograms(WidgetTest):
@@ -264,3 +270,138 @@ class TestInterferogramBaselineEditor(WidgetTest):
         self.widget.flow_view.widgets()[0].parent().closeRequested.emit()
         wait_for_preview(self.widget)
         self.assertEqual(self.widget.curveplot.markings, [])
+
+
+class TestDropoutCorrectionEditor(WidgetTest):
+    def setUp(self):
+        self.widget = self.create_widget(OWPreprocessInterferograms)
+        self.data = add_dropout(simulated_map(), 150, [4, 5, 6])
+
+    def add_editor(self, editor=DropoutCorrectionEditor):
+        self.widget.add_preprocessor(pack_editor(editor))
+        wait_for_preview(self.widget)
+        return self.widget.flow_view.widgets()[-1]
+
+    def edit(self, editor, **kwargs):
+        for name, value in kwargs.items():
+            setattr(editor, name, value)
+        editor.edited.emit()
+        wait_for_preview(self.widget)
+
+    def shown_positions(self, editor):
+        in_markings = self.widget.curveplot.in_markings
+        return [line.value() for line in editor.position_lines if in_markings(line)]
+
+    def test_registered(self):
+        self.assertIn(
+            DropoutCorrectionEditor, preprocess_interferogram_editors.sorted()
+        )
+
+    def test_preview_uses_whole_data(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        self.widget.preview_curves = 5  # fewer than scan lines
+        editor = self.add_editor()
+        self.assertEqual(self.shown_positions(editor), [150])
+        self.assertIn("150 (5 of 12 lines)", editor.info.text())
+        before = self.widget.curveplot.data
+        after = self.widget.curveplot_after.data
+        self.assertEqual(len(before), 5)
+        np.testing.assert_equal(before.ids, after.ids)
+        expected = DropoutCorrection()(self.data)
+        rows = [list(self.data.ids).index(i) for i in after.ids]
+        np.testing.assert_equal(after.X, expected.X[rows])
+
+    def test_output(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        self.add_editor()
+        self.widget.commit.now()
+        self.wait_until_finished()
+        out = self.get_output(self.widget.Outputs.preprocessed_data)
+        np.testing.assert_equal(out.X, DropoutCorrection()(self.data).X)
+
+    def test_replaced_values_shown(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        self.widget.preview_curves = 100
+        editor = self.add_editor()
+        self.assertTrue(self.widget.curveplot.in_markings(editor.filled_curve))
+        x, _ = editor.filled_curve.getData()
+        _, y = editor.filled_curve.getData()
+        self.assertEqual(set(x[~np.isnan(y)]), {149, 150, 151})
+
+    def test_followed_by_baseline(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        editor = self.add_editor()
+        self.widget.add_preprocessor(pack_editor(InterferogramBaselineEditor))
+        baseline = self.widget.flow_view.widgets()[-1]
+        self.process_events(lambda: baseline.low is not None)
+        wait_for_preview(self.widget)
+        self.assertEqual(self.shown_positions(editor), [150])
+        self.assertEqual(len(baseline.preview_data), 25)
+        self.widget.flow_view.set_preview_n(1)
+        self.widget.show_preview()
+        wait_for_preview(self.widget)
+        self.assertEqual(self.shown_positions(editor), [])
+        self.assertIs(self.widget.curveplot.data, baseline.preview_data)
+        self.assertTrue(self.widget.curveplot.in_markings(baseline.baseline_curve))
+
+    def test_keep(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        editor = self.add_editor()
+        self.edit(editor, keep="150")
+        self.assertEqual(self.shown_positions(editor), [])
+        self.assertFalse(self.widget.curveplot.in_markings(editor.filled_curve))
+        self.assertEqual(editor.info.text(), "No dropouts were detected.")
+        self.edit(editor, keep="a")
+        self.assertTrue(editor.Error.exception.is_shown())
+        self.assertEqual(editor.info.text(), "")
+
+    def test_line_attr(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        editor = self.add_editor()
+        self.assertEqual(list(editor.line_attr_model), ["map_x", "map_y"])
+        self.assertEqual(editor.line_attr_cb.currentText(), "map_y")
+        simulate.combobox_activate_item(editor.line_attr_cb, "map_x")
+        wait_for_preview(self.widget)
+        self.assertEqual(editor.parameters()["line_attr"], "map_x")
+        self.assertEqual(self.shown_positions(editor), [])
+
+    def test_no_coordinates(self):
+        self.send_signal(self.widget.Inputs.data, Table("iris"))
+        editor = self.add_editor()
+        self.assertTrue(editor.Error.exception.is_shown())
+        self.assertEqual(editor.line_attr_cb.currentText(), "map_y")
+
+    def test_mostly_replaced(self):
+        self.send_signal(
+            self.widget.Inputs.data, add_dropout(self.data, 200, [0, 1, 2, 3, 4])
+        )
+        editor = self.add_editor()
+        self.assertFalse(editor.Warning.mostly_replaced.is_shown())
+        data = add_dropout(simulated_map(), 200, [0, 1, 2, 9, 10])
+        self.send_signal(self.widget.Inputs.data, data)
+        wait_for_preview(self.widget)
+        self.assertTrue(editor.Warning.mostly_replaced.is_shown())
+
+    def test_remove_data(self):
+        self.send_signal(self.widget.Inputs.data, self.data)
+        editor = self.add_editor()
+        self.send_signal(self.widget.Inputs.data, None)
+        self.assertEqual(self.widget.curveplot.markings, [])
+        self.assertEqual(editor.info.text(), "")
+
+    def test_settings(self):
+        action = next(
+            a
+            for a in self.widget.PREPROCESSORS
+            if a.viewclass is DropoutCorrectionEditor
+        )
+        self.widget.add_preprocessor(action)
+        editor = self.widget.flow_view.widgets()[0]
+        editor._set_line_attrs(["map_x", "map_y"])
+        editor.line_attr, editor.threshold, editor.keep = "map_x", 0.4, "150"
+        editor.edited.emit()
+        settings = self.widget.settingsHandler.pack_data(self.widget)
+        widget = self.create_widget(OWPreprocessInterferograms, settings)
+        loaded = widget.flow_view.widgets()[0]
+        self.assertEqual(loaded.parameters(), editor.parameters())
+        self.assertEqual(loaded.line_attr_cb.currentText(), "map_x")

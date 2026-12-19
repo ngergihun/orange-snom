@@ -31,7 +31,8 @@ def estimate_burst_region(x, ys):
     the baseline.
 
     The centerburst is the largest deviation of the average interferogram from
-    its median. The section extends for 1/16 of the x range to each side.
+    its median. The section extends for 1/16 of the x range to each side, or to
+    the end of data if there would be too few points left for a baseline.
 
     Return a tuple (low, high) or None if there is no data to estimate from.
     """
@@ -42,7 +43,12 @@ def estimate_burst_region(x, ys):
     mean = np.nanmean(ys[:, valid], axis=0)
     burst = x[valid][np.argmax(np.abs(mean - np.median(mean)))]
     halfwidth = (np.max(x) - np.min(x)) / 16
-    return burst - halfwidth, burst + halfwidth
+    low, high = burst - halfwidth, burst + halfwidth
+    if 0 < np.sum(x <= low) < MIN_PART_POINTS:
+        low = np.min(x) - halfwidth
+    if 0 < np.sum(x >= high) < MIN_PART_POINTS:
+        high = np.max(x) + halfwidth
+    return low, high
 
 
 def _step_heights(x, y, gap_left=0, gap_right=0):
@@ -134,7 +140,8 @@ def detect_jumps(x, ys, low, high):
     noise = np.median(diffs, axis=1)
     noise = np.where(noise > 0, noise, diffs.mean(axis=1))
     weights = 1 / noise**2
-    y = weights @ ys / weights.sum()
+    # np.dot because matmul (@) gives unfounded warnings on macOS
+    y = np.dot(weights, ys) / weights.sum()
 
     low, high = min(low, high), max(low, high)
     parts = [part for part in (x <= low, (x >= high) & (x > low)) if part.any()]
@@ -159,6 +166,35 @@ def _baseline_parts(x, low, high, jumps):
     outside = (x <= low) | (x >= high)
     part = np.searchsorted(np.sort(jumps), x) + (len(jumps) + 1) * (x >= high)
     return [(part == p) & outside for p in np.unique(part[outside])]
+
+
+def baseline_region(x, ys, low=None, high=None):
+    """Return ordered limits of the section around the centerburst. Those that
+    are None are estimated from data."""
+    if low is None or high is None:
+        estimated = estimate_burst_region(x, ys)
+        if estimated is None:
+            # without any values there is nothing to leave out
+            estimated = (np.min(x), np.min(x)) if len(x) else (0.0, 0.0)
+        low = estimated[0] if low is None else low
+        high = estimated[1] if high is None else high
+    return min(low, high), max(low, high)
+
+
+def check_baseline_parts(x, low, high, jumps):
+    """Raise an exception if there are too few points for a baseline."""
+    if len(x) == 0:
+        return
+    parts = _baseline_parts(x, low, high, jumps)
+    if not parts:
+        raise PreprocessException("No data outside of the centerburst section.")
+    for sel in parts:
+        if sel.sum() < MIN_PART_POINTS:
+            px = x[sel]
+            raise PreprocessException(
+                f"Too few points for a baseline between {px.min():g} and "
+                f"{px.max():g}. Check the centerburst section and jumps."
+            )
 
 
 def interferogram_baseline(x, ys, low, high, jumps=(), smoothness=1e4):
@@ -262,35 +298,10 @@ class InterferogramBaseline(Preprocess):
         self.smoothness = smoothness
         self.sub = sub
 
-    def _region(self, x, ys):
-        low, high = self.low, self.high
-        if low is None or high is None:
-            estimated = estimate_burst_region(x, ys)
-            if estimated is None:
-                # without any values there is nothing to leave out
-                estimated = (np.min(x), np.min(x)) if len(x) else (0.0, 0.0)
-            low = estimated[0] if low is None else low
-            high = estimated[1] if high is None else high
-        return min(low, high), max(low, high)
-
-    def _check_parts(self, x, low, high):
-        if len(x) == 0:
-            return
-        parts = _baseline_parts(x, low, high, self.jumps)
-        if not parts:
-            raise PreprocessException("No data outside of the centerburst section.")
-        for sel in parts:
-            if sel.sum() < MIN_PART_POINTS:
-                px = x[sel]
-                raise PreprocessException(
-                    f"Too few points for a baseline between {px.min():g} and "
-                    f"{px.max():g}. Check the centerburst section and jumps."
-                )
-
     def __call__(self, data):
         x = getx(data)
-        low, high = self._region(x, data.X)
-        self._check_parts(x, low, high)
+        low, high = baseline_region(x, data.X, self.low, self.high)
+        check_baseline_parts(x, low, high, self.jumps)
         common = _InterferogramBaselineCommon(
             low, high, self.jumps, self.smoothness, self.sub, data.domain
         )
