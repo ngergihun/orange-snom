@@ -27,12 +27,18 @@ from orangecontrib.snom.widgets.preprocessors.ifg_baseline import (
 from orangecontrib.snom.widgets.preprocessors.ifg_dropouts import (
     DropoutCorrectionEditor,
 )
+from orangecontrib.snom.widgets.preprocessors.ifg_spikes import (
+    EACH_HARMONIC,
+    SpikeRemovalEditor,
+)
 from orangecontrib.snom.widgets.preprocessors.registry import (
     preprocess_interferogram_editors,
 )
 from orangecontrib.snom.preprocess.ifg_dropouts import DropoutCorrection
+from orangecontrib.snom.preprocess.ifg_spikes import SpikeRemoval
 from orangecontrib.snom.tests.test_ifg_baseline import simulated_ifgs
 from orangecontrib.snom.tests.test_ifg_dropouts import add_dropout, simulated_map
+from orangecontrib.snom.tests.test_ifg_spikes import simulated_spikes, without_channels
 
 
 class TestOWPreprocessInterferograms(WidgetTest):
@@ -405,3 +411,134 @@ class TestDropoutCorrectionEditor(WidgetTest):
         loaded = widget.flow_view.widgets()[0]
         self.assertEqual(loaded.parameters(), editor.parameters())
         self.assertEqual(loaded.line_attr_cb.currentText(), "map_x")
+
+
+class TestSpikeRemovalEditor(WidgetTest):
+    def setUp(self):
+        self.widget = self.create_widget(OWPreprocessInterferograms)
+        self.data = simulated_spikes()
+
+    def add_editor(self):
+        action = next(
+            a for a in self.widget.PREPROCESSORS if a.viewclass is SpikeRemovalEditor
+        )
+        self.widget.add_preprocessor(action)
+        return self.widget.flow_view.widgets()[-1]
+
+    def send(self, data):
+        self.send_signal(self.widget.Inputs.data, data)
+        wait_for_preview(self.widget)
+
+    def warnings(self, editor):
+        names = ("missing_phase", "missing_amplitude", "not_detectable", "few_runs")
+        return [n for n in names if getattr(editor.Warning, n).is_shown()]
+
+    def check_output(self, pp, data=None):
+        self.widget.commit.now()
+        self.wait_until_finished()
+        out = self.get_output(self.widget.Outputs.preprocessed_data)
+        np.testing.assert_array_equal(out.X, pp(self.data if data is None else data).X)
+
+    def test_registered(self):
+        self.assertIn(SpikeRemovalEditor, preprocess_interferogram_editors.sorted())
+
+    def test_output(self):
+        editor = self.add_editor()
+        self.send(self.data)
+        self.assertEqual(editor.info.text(), "Replaced in 10 of 320 rows, at 20, 40")
+        self.assertEqual(self.warnings(editor), [])
+        self.check_output(SpikeRemoval())
+
+    def test_options(self):
+        editor = self.add_editor()
+        self.send(self.data)
+        variables = ["map_x", "map_y", "run", "channel"]
+        self.assertEqual(list(editor.models["run_attr"]), variables)
+        self.assertEqual(list(editor.models["channel_attr"]), ["channel"])
+        self.assertEqual(
+            list(editor.models["detect_in"]), [EACH_HARMONIC, "O0", "O2", "O3"]
+        )
+        self.assertEqual(editor.run_attr_cb.currentText(), "run")
+        self.assertEqual(editor.channel_attr_cb.currentText(), "channel")
+        self.assertEqual(editor.detect_in_cb.currentText(), "O2")
+
+    def test_detect_in(self):
+        editor = self.add_editor()
+        self.send(self.data)
+        simulate.combobox_activate_item(editor.detect_in_cb, EACH_HARMONIC)
+        wait_for_preview(self.widget)
+        self.assertEqual(self.warnings(editor), [])
+        self.check_output(SpikeRemoval(detect_in=None))
+        simulate.combobox_activate_item(editor.detect_in_cb, "O3")
+        wait_for_preview(self.widget)
+        self.assertEqual(editor.info.text(), "No spikes were detected.")
+
+    def test_spikes_shown(self):
+        self.widget.preview_curves = 1000
+        editor = self.add_editor()
+        self.send(self.data)
+        self.assertTrue(self.widget.curveplot.in_markings(editor.spike_points))
+        x, y = editor.spike_points.getData()
+        self.assertEqual(len(x), 10)
+        self.assertEqual(set(x), {20, 40})
+        changed = SpikeRemoval()(self.data).X != self.data.X
+        self.assertEqual(sorted(y), sorted(self.data.X[changed]))
+        self.send_signal(self.widget.Inputs.data, None)
+        self.assertEqual(self.widget.curveplot.markings, [])
+        self.assertEqual(editor.info.text(), "")
+
+    def test_preview_uses_whole_data(self):
+        self.widget.preview_curves = 5
+        editor = self.add_editor()
+        self.send(self.data)
+        self.assertIn("at 20, 40", editor.info.text())
+        after = self.widget.curveplot_after.data
+        rows = [list(self.data.ids).index(i) for i in after.ids]
+        np.testing.assert_array_equal(after.X, SpikeRemoval()(self.data).X[rows])
+
+    def test_warnings(self):
+        editor = self.add_editor()
+        for missing, warnings in [
+            (["O2P"], ["missing_phase"]),
+            (["O3A"], ["missing_amplitude"]),
+            (["O2P", "O3A"], ["missing_phase", "missing_amplitude"]),
+            (["O2A", "O2P"], ["not_detectable"]),
+            ([], []),
+        ]:
+            with self.subTest(missing):
+                data = without_channels(self.data, *missing)
+                self.send(data)
+                self.assertEqual(self.warnings(editor), warnings)
+                self.assertFalse(editor.Error.exception.is_shown())
+                self.check_output(SpikeRemoval(), data)  # still calculated
+        run, x = self.data.get_column("run"), self.data.get_column("map_x")
+        self.send(self.data[(run < 2) | (x == 0)])
+        self.assertEqual(self.warnings(editor), ["few_runs"])
+
+    def test_errors(self):
+        editor = self.add_editor()
+        self.send(without_channels(self.data, "O2P"))
+        self.send(Table("iris"))
+        self.assertTrue(editor.Error.exception.is_shown())
+        self.assertEqual(self.warnings(editor), [])
+        self.assertEqual(editor.run_attr_cb.currentText(), "run")
+
+    def test_no_rows(self):
+        editor = self.add_editor()
+        self.send(self.data[:0])
+        self.assertFalse(editor.Error.exception.is_shown())
+
+    def test_settings(self):
+        editor = self.add_editor()
+        self.send(self.data)
+        for detect_in, expected in (("O3", "O3"), (EACH_HARMONIC, None)):
+            editor.detect_in, editor.threshold = detect_in, 12.0
+            editor.run_attr = "map_x"
+            editor.edited.emit()
+            self.assertEqual(editor.parameters()["detect_in"], expected)
+            settings = self.widget.settingsHandler.pack_data(self.widget)
+            widget = self.create_widget(OWPreprocessInterferograms, settings)
+            loaded = widget.flow_view.widgets()[0]
+            self.assertEqual(loaded.parameters(), editor.parameters())
+            self.assertEqual(loaded.detect_in_cb.currentText(), detect_in)
+            self.assertEqual(loaded.run_attr_cb.currentText(), "map_x")

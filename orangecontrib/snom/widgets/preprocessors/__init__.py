@@ -7,3 +7,4 @@ from orangecontrib.snom.widgets.preprocessors import linelevel  # noqa: F401
 from orangecontrib.snom.widgets.preprocessors import self_reference  # noqa: F401
 from orangecontrib.snom.widgets.preprocessors import ifg_baseline  # noqa: F401
 from orangecontrib.snom.widgets.preprocessors import ifg_dropouts  # noqa: F401
+from orangecontrib.snom.widgets.preprocessors import ifg_spikes  # noqa: F401
