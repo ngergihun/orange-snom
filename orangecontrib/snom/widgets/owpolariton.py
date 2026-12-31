@@ -59,9 +59,57 @@ def perpendicular_step(start, end, size):
     return normal / pixels if pixels else np.zeros(2)
 
 
+# New: the options for resolution and interpolation follow the Profile tool in Gwyddion:
+# https://gwyddion.net/documentation/user-guide-en/basic-operations.html#profile
+# https://gwyddion.net/documentation/user-guide-en/interpolation.html
+# Each function gets the relative position (from 0 to 1) between two pixels and returns
+# weights of neighbouring pixels: 0 is the preceding pixel and 1 the following.
+# B-spline and O-MOMS are left out because there an unknown value affects all others.
+INTERPOLATIONS = {
+    "Round": None,  # the closest pixel
+    "Linear": lambda t: {0: 1 - t, 1: t},
+    "Key": lambda t: {
+        -1: (-(t**3) + 2 * t**2 - t) / 2,
+        0: (3 * t**3 - 5 * t**2 + 2) / 2,
+        1: (-3 * t**3 + 4 * t**2 + t) / 2,
+        2: (t**3 - t**2) / 2,
+    },
+    "Schaum": lambda t: {
+        -1: -t * (t - 1) * (t - 2) / 6,
+        0: (t**2 - 1) * (t - 2) / 2,
+        1: -t * (t + 1) * (t - 2) / 2,
+        2: t * (t**2 - 1) / 6,
+    },
+}
+
+
+# New
+def interpolate(image, cols, rows, weights):
+    """Values between pixels: cols and rows are 1D arrays with (float) pixel indices.
+
+    A value is unknown if any pixel needed for it is unknown. The image is extended
+    with its border pixels.
+    """
+    col0, row0 = np.floor(cols).astype(int), np.floor(rows).astype(int)
+    col_weights, row_weights = weights(cols - col0), weights(rows - row0)
+    out = np.zeros(len(cols))
+    for i, row_weight in row_weights.items():
+        row = np.clip(row0 + i, 0, image.shape[0] - 1)
+        for j, col_weight in col_weights.items():
+            col = np.clip(col0 + j, 0, image.shape[1] - 1)
+            weight = row_weight * col_weight
+            # do not multiply unknown values with 0 (or its rounding error)
+            used = np.abs(weight) > 1e-9
+            out[used] += weight[used] * image[row[used], col[used]]
+    return out
+
+
 # New: owhyper traces (ImageSelectionMixin.select_line) use all pixels touched by the
-# line, which are not equidistant. Here there is one value per pixel step.
-def extract_line_profile(image, lsx, lsy, start, end, width=1):
+# line, which are not equidistant. Here there is one value per pixel step, unless the
+# number of points is given.
+def extract_line_profile(
+    image, lsx, lsy, start, end, width=1, points=None, interpolation="Round"
+):
     """Extract pixel values along a line.
 
     :param image: 2D array (rows are y, columns are x)
@@ -71,8 +119,10 @@ def extract_line_profile(image, lsx, lsy, start, end, width=1):
     :param end: line end (x, y) in image coordinates
     :param width: number of pixels, perpendicular to the line, to average. It should
         be odd so that the averaged pixels are symmetric around the line.
+    :param points: number of points along the line, or None for one per pixel step
+    :param interpolation: a key of INTERPOLATIONS
     :return: equidistant distances from the line start (in units of the image axes)
-        and (averaged) values of the pixels there. Parts of the line outside of the
+        and (averaged) image values there. Parts of the line outside of the
         image are skipped. Averages ignore unknown values and pixels outside.
     """
     size = np.array([pixel_size(lsx), pixel_size(lsy)])
@@ -82,10 +132,12 @@ def extract_line_profile(image, lsx, lsy, start, end, width=1):
     end = np.rint((np.array(end) - first) / size)
 
     steps = int(np.max(np.abs(end - start)))
-    positions = np.linspace(start, end, steps + 1)
-    distances = np.linspace(0, np.linalg.norm((end - start) * size), steps + 1)
+    if points is None or steps == 0:  # a single pixel can not have more points
+        points = steps + 1
+    positions = np.linspace(start, end, points)
+    distances = np.linspace(0, np.linalg.norm((end - start) * size), points)
 
-    # parallel lines; the shape of cols and rows is (width, steps + 1)
+    # parallel lines; the shape of cols and rows is (width, points)
     offsets = np.arange(width) - (width - 1) / 2
     step = perpendicular_step(start * size, end * size, size) / size
     positions = positions + offsets[:, None, None] * step
@@ -98,10 +150,14 @@ def extract_line_profile(image, lsx, lsy, start, end, width=1):
         distances = distances - distances[0]
 
     values = np.full(cols.shape, np.nan)
-    values[inside] = image[rows[inside], cols[inside]]
-    # with sloped lines neighbouring offsets can hit the same pixel: use it once
-    repeated = (cols[1:] == cols[:-1]) & (rows[1:] == rows[:-1])
-    values[1:][repeated] = np.nan
+    weights = INTERPOLATIONS[interpolation]
+    if weights is not None:
+        values[inside] = interpolate(image, *positions[inside].T, weights)
+    else:
+        values[inside] = image[rows[inside], cols[inside]]
+        # with sloped lines neighbouring offsets can hit the same pixel: use it once
+        repeated = (cols[1:] == cols[:-1]) & (rows[1:] == rows[:-1])
+        values[1:][repeated] = np.nan
     known = ~np.isnan(values)
     with np.errstate(invalid="ignore"):  # no known values
         means = np.where(known, values, 0).sum(axis=0) / known.sum(axis=0)
@@ -217,12 +273,18 @@ class PolaritonImagePlot(BasicImagePlot):
         return [(p.x(), p.y()) for p in ends]
 
     # New: profile of the image that is currently shown
-    def line_profile(self):
+    def line_profile(self, points=None, interpolation="Round"):
         if not self.lsx or not self.lsy:
             return None
         image = self.img.image[:, :, 0]
         return extract_line_profile(
-            image, self.lsx, self.lsy, *self.line_ends(), width=self.profile_width
+            image,
+            self.lsx,
+            self.lsy,
+            *self.line_ends(),
+            width=self.profile_width,
+            points=points,
+            interpolation=interpolation,
         )
 
 
@@ -259,7 +321,11 @@ class OWPolariton(OWWidget):
     value_type = 1  # read by BasicImagePlot; 1 means "Use feature" in OWHyper
     attr_value = ContextSetting(None)
 
-    profile_width = Setting(1)  # New: number of averaged pixels, always odd
+    # New: settings of the line profile
+    profile_width = Setting(1)  # number of averaged pixels, always odd
+    fix_resolution = Setting(False)  # if False there is one point per pixel step
+    resolution = Setting(500)  # number of points along the line
+    interpolation = Setting("Round")
 
     # Source: owhyper.OWHyper; BasicImagePlot expects these messages in its parent
     class Warning(OWWidget.Warning):
@@ -340,6 +406,32 @@ class OWPolariton(OWWidget):
         # wait until the whole number is typed
         self.profile_width_spin.setKeyboardTracking(False)
         self.imageplot.set_profile_width(self.profile_width)
+        self.fix_resolution_cb, self.resolution_spin = gui.spin(
+            profilebox,
+            self,
+            "resolution",
+            minv=2,
+            maxv=10000,
+            label="Fix resolution:",
+            checked="fix_resolution",
+            tooltip="Number of points along the line. "
+            "If not set, there is one point per pixel.",
+            callback=self.update_line_profile,
+            checkCallback=self.update_line_profile,
+        )
+        self.resolution_spin.setSuffix(" pts")
+        self.resolution_spin.setKeyboardTracking(False)
+        self.interpolation_combo = gui.comboBox(
+            profilebox,
+            self,
+            "interpolation",
+            label="Interpolation:",
+            orientation=Qt.Horizontal,
+            items=list(INTERPOLATIONS),
+            sendSelectedValue=True,
+            tooltip="For points that are not in pixel centers.",
+            callback=self.update_line_profile,
+        )
 
         colorsbox = gui.widgetBox(self.controlArea, "Image colors")
         colorsbox.layout().addWidget(self.imageplot.color_settings_box)
@@ -382,7 +474,10 @@ class OWPolariton(OWWidget):
     # New: a table with a single row, where features are distances along the line.
     # Meta "wn" is the feature (its name, a number for spectra) shown in the image.
     def line_profile_table(self):
-        profile = self.imageplot.line_profile()
+        profile = self.imageplot.line_profile(
+            points=self.resolution if self.fix_resolution else None,
+            interpolation=self.interpolation,
+        )
         if profile is None or not len(profile[0]):
             return None
         distances, values = profile
@@ -408,6 +503,10 @@ class OWPolariton(OWWidget):
         if self.profile_width % 2 == 0:  # even numbers can be typed
             self.profile_width += 1
         self.imageplot.set_profile_width(self.profile_width)
+        self.update_line_profile()
+
+    # New
+    def update_line_profile(self):
         self.plot_line_profile()
         self.output_line_profile()
 

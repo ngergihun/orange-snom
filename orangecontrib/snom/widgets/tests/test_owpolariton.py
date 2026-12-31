@@ -12,6 +12,7 @@ from Orange.widgets.tests.base import WidgetTest
 from Orange.widgets.tests.utils import simulate
 
 from orangecontrib.snom.widgets.owpolariton import (
+    INTERPOLATIONS,
     OWPolariton,
     extract_line_profile,
 )
@@ -103,6 +104,91 @@ class TestExtractLineProfile(unittest.TestCase):
         _, values = extract_line_profile(image, ls, ls, (0, 0), (6, 6), width=5)
         expected = np.mean([image[2, 4], image[3, 3], image[4, 2]])
         self.assertAlmostEqual(values[3], expected)
+
+    def test_interpolation_in_pixel_centers(self):
+        """Without fixed resolution, straight lines do not need interpolation."""
+        image = np.random.RandomState(0).rand(3, 4)
+        image[1, 2] = np.nan
+        for interpolation in INTERPOLATIONS:
+            for width in [1, 3]:
+                with self.subTest(interpolation, width=width):
+                    _, values = extract_line_profile(
+                        *(image, self.lsx, self.lsy, (10, 1), (16, 1)),
+                        width=width,
+                        interpolation=interpolation,
+                    )
+                    rows = image if width == 3 else image[1:2]
+                    expected = [
+                        np.mean(c[~np.isnan(c)]) if not np.isnan(c).all() else np.nan
+                        for c in rows.T
+                    ]
+                    np.testing.assert_allclose(values, expected)
+
+    def test_points(self):
+        distances, values = self.extract((10, 1), (16, 1), points=7)
+        np.testing.assert_allclose(distances, np.arange(7))
+        # points with natural resolution are a subset of those with a higher one
+        np.testing.assert_equal(values[::2], [4, 5, 6, 7])
+        self.assertTrue(set(values) <= {4, 5, 6, 7})
+        # also fewer points
+        distances, values = self.extract((10, 1), (16, 1), points=2)
+        np.testing.assert_allclose(distances, [0, 6])
+        np.testing.assert_equal(values, [4, 7])
+        # a line within a single pixel
+        distances, _ = self.extract((10, 1), (10, 1), points=7)
+        np.testing.assert_equal(distances, [0])
+
+    def test_linear(self):
+        _, values = self.extract(
+            (10, 1), (16, 1), points=7, interpolation="Linear"
+        )
+        np.testing.assert_allclose(values, np.linspace(4, 7, 7))
+        # sloped, averaged: the image is a plane, so averaging has no effect
+        x, y = np.meshgrid(np.arange(20), np.arange(20))
+        ls = (0, 19, 20)
+        _, values = extract_line_profile(
+            *(x + 3.0 * y, ls, ls, (5, 5), (14, 9)),
+            width=5,
+            points=50,
+            interpolation="Linear",
+        )
+        np.testing.assert_allclose(values, np.linspace(20, 41, 50))
+
+    def test_interpolation_order(self):
+        """Key has to reproduce polynomials of degree 2 and Schaum of degree 3."""
+        x, y = np.meshgrid(np.arange(12.0), np.arange(12.0))
+        ls = (0, 11, 12)
+        line = (ls, ls, (2, 3), (9, 8))
+        xs, ys = np.linspace(2, 9, 40), np.linspace(3, 8, 40)
+        for interpolation, degree in [("Linear", 1), ("Key", 2), ("Schaum", 3)]:
+            with self.subTest(interpolation):
+
+                def error(d, interpolation=interpolation):
+                    _, values = extract_line_profile(
+                        *(x**d - 2 * y**d, *line),
+                        points=40,
+                        interpolation=interpolation,
+                    )
+                    return np.max(np.abs(values - (xs**d - 2 * ys**d)))
+
+                self.assertLess(error(degree), 1e-9)
+                self.assertGreater(error(degree + 1), 1e-2)
+
+    def test_interpolation_unknown(self):
+        image = np.ones((5, 9))
+        image[2, 4] = np.nan
+        for interpolation, reach in [("Linear", 1), ("Key", 2), ("Schaum", 2)]:
+            with self.subTest(interpolation):
+                distances, values = extract_line_profile(
+                    *(image, (0, 8, 9), (0, 4, 5), (0, 2), (8, 2)),
+                    points=33,
+                    interpolation=interpolation,
+                )
+                # in the centers of other pixels the unknown one is not needed
+                affected = np.abs(distances - 4) < reach
+                affected &= (distances % 1 != 0) | (distances == 4)
+                np.testing.assert_equal(np.isnan(values), affected)
+                np.testing.assert_allclose(values[~affected], 1)
 
 
 class TestOWPolariton(WidgetTest):
@@ -361,6 +447,45 @@ class TestOWPolariton(WidgetTest):
         saved = self.get_output("Line profile", widget=widget)
         np.testing.assert_equal(saved.X, out.X)
         self.assertFalse(widget.imageplot.line.band().isEmpty())
+
+    def test_resolution_and_interpolation(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        natural = self.get_output("Line profile")
+        self.assertEqual(natural.X.shape, (1, 4))
+        w = self.widget
+        self.assertFalse(w.resolution_spin.isEnabled())
+
+        def output():
+            out = self.get_output("Line profile")
+            np.testing.assert_equal(w.curveplot.data.X, out.X)
+            return out
+
+        w.fix_resolution_cb.click()
+        self.assertTrue(w.resolution_spin.isEnabled())
+        self.assertEqual(output().X.shape, (1, 500))
+        w.resolution_spin.setValue(31)
+        out = output()
+        self.assertEqual(out.X.shape, (1, 31))
+        self.assertEqual(out[0]["wn"], natural[0]["wn"])
+        np.testing.assert_equal(out.X[:, ::10], natural.X)
+        self.assertEqual(set(out.X[0]), set(natural.X[0]))
+
+        linear = list(INTERPOLATIONS).index("Linear")
+        simulate.combobox_activate_index(w.interpolation_combo, linear)
+        expected = np.interp(np.linspace(0, 3, 31), np.arange(4), natural.X[0])
+        np.testing.assert_allclose(output().X[0], expected)
+
+        settings = w.settingsHandler.pack_data(w)
+        widget = self.create_widget(OWPolariton, stored_settings=settings)
+        self.send_signal("Data", self.mosaic, widget=widget)
+        wait_for_image(widget)
+        saved = self.get_output("Line profile", widget=widget)
+        np.testing.assert_allclose(saved.X[0], expected)
+        self.assertEqual(widget.interpolation_combo.currentText(), "Linear")
+
+        w.fix_resolution_cb.click()
+        np.testing.assert_allclose(output().X, natural.X)
 
     def test_line_outside(self):
         self.send_signal("Data", self.mosaic)
