@@ -15,6 +15,7 @@ from AnyQt.QtWidgets import QSplitter
 # binding, which could be one that AnyQt does not support (PySide6)
 import numpy as np
 import pyqtgraph as pg
+import scipy.sparse as sp
 
 from Orange.data import (
     ContinuousVariable,
@@ -84,35 +85,39 @@ INTERPOLATIONS = {
 
 
 # New
-def interpolate(image, cols, rows, weights):
-    """Values between pixels: cols and rows are 1D arrays with (float) pixel indices.
+def interpolation_weights(cols, rows, shape, weights):
+    """Pixels, and their weights, that are needed for values between pixels.
 
-    A value is unknown if any pixel needed for it is unknown. The image is extended
-    with its border pixels.
+    :param cols: 1D array of (float) pixel indices; the same for rows
+    :param shape: image shape; the image is extended with its border pixels
+    :param weights: a function from INTERPOLATIONS
+    :return: four 1D arrays: index into cols/rows, pixel row, pixel column, weight
     """
     col0, row0 = np.floor(cols).astype(int), np.floor(rows).astype(int)
-    col_weights, row_weights = weights(cols - col0), weights(rows - row0)
-    out = np.zeros(len(cols))
-    for i, row_weight in row_weights.items():
-        row = np.clip(row0 + i, 0, image.shape[0] - 1)
-        for j, col_weight in col_weights.items():
-            col = np.clip(col0 + j, 0, image.shape[1] - 1)
+    parts = []
+    for i, row_weight in weights(rows - row0).items():
+        row = np.clip(row0 + i, 0, shape[0] - 1)
+        for j, col_weight in weights(cols - col0).items():
+            col = np.clip(col0 + j, 0, shape[1] - 1)
             weight = row_weight * col_weight
-            # do not multiply unknown values with 0 (or its rounding error)
-            used = np.abs(weight) > 1e-9
-            out[used] += weight[used] * image[row[used], col[used]]
-    return out
+            # pixels with weight 0 (or its rounding error) are not needed: this is
+            # important if they are unknown
+            used = np.flatnonzero(np.abs(weight) > 1e-9)
+            parts.append((used, row[used], col[used], weight[used]))
+    return tuple(np.concatenate(p) for p in zip(*parts, strict=True))
 
 
 # New: owhyper traces (ImageSelectionMixin.select_line) use all pixels touched by the
 # line, which are not equidistant. Here there is one value per pixel step, unless the
 # number of points is given.
-def extract_line_profile(
-    image, lsx, lsy, start, end, width=1, points=None, interpolation="Round"
-):
-    """Extract pixel values along a line.
+class LineSampler:
+    """Extracts values along a line from any number of images with the same pixels.
 
-    :param image: 2D array (rows are y, columns are x)
+    Attributes:
+        distances: equidistant distances from the line start (in units of the image
+            axes). Parts of the line outside of the image are skipped.
+        rows, cols: indices of image pixels that profile() needs
+
     :param lsx: (first, last, size) of the pixel centers on the x axis
     :param lsy: (first, last, size) of the pixel centers on the y axis
     :param start: line start (x, y) in image coordinates
@@ -121,47 +126,93 @@ def extract_line_profile(
         be odd so that the averaged pixels are symmetric around the line.
     :param points: number of points along the line, or None for one per pixel step
     :param interpolation: a key of INTERPOLATIONS
-    :return: equidistant distances from the line start (in units of the image axes)
-        and (averaged) image values there. Parts of the line outside of the
-        image are skipped. Averages ignore unknown values and pixels outside.
     """
-    size = np.array([pixel_size(lsx), pixel_size(lsy)])
-    first = np.array([lsx[0], lsy[0]])
-    # the line connects centers of the pixels in which it starts and ends
-    start = np.rint((np.array(start) - first) / size)
-    end = np.rint((np.array(end) - first) / size)
 
-    steps = int(np.max(np.abs(end - start)))
-    if points is None or steps == 0:  # a single pixel can not have more points
-        points = steps + 1
-    positions = np.linspace(start, end, points)
-    distances = np.linspace(0, np.linalg.norm((end - start) * size), points)
+    MAX_CHUNK = 10_000_000  # array elements
 
-    # parallel lines; the shape of cols and rows is (width, points)
-    offsets = np.arange(width) - (width - 1) / 2
-    step = perpendicular_step(start * size, end * size, size) / size
-    positions = positions + offsets[:, None, None] * step
-    cols, rows = np.moveaxis(np.rint(positions).astype(int), -1, 0)
+    def __init__(
+        self, lsx, lsy, start, end, width=1, points=None, interpolation="Round"
+    ):
+        size = np.array([pixel_size(lsx), pixel_size(lsy)])
+        first = np.array([lsx[0], lsy[0]])
+        # the line connects centers of the pixels in which it starts and ends
+        start = np.rint((np.array(start) - first) / size)
+        end = np.rint((np.array(end) - first) / size)
 
-    inside = (cols >= 0) & (cols < lsx[2]) & (rows >= 0) & (rows < lsy[2])
-    on_image = inside[width // 2]  # the line itself
-    distances = distances[on_image]
-    if len(distances):
-        distances = distances - distances[0]
+        steps = int(np.max(np.abs(end - start)))
+        if points is None or steps == 0:  # a single pixel can not have more points
+            points = steps + 1
+        positions = np.linspace(start, end, points)
+        distances = np.linspace(0, np.linalg.norm((end - start) * size), points)
 
-    values = np.full(cols.shape, np.nan)
-    weights = INTERPOLATIONS[interpolation]
-    if weights is not None:
-        values[inside] = interpolate(image, *positions[inside].T, weights)
-    else:
-        values[inside] = image[rows[inside], cols[inside]]
-        # with sloped lines neighbouring offsets can hit the same pixel: use it once
-        repeated = (cols[1:] == cols[:-1]) & (rows[1:] == rows[:-1])
-        values[1:][repeated] = np.nan
-    known = ~np.isnan(values)
-    with np.errstate(invalid="ignore"):  # no known values
-        means = np.where(known, values, 0).sum(axis=0) / known.sum(axis=0)
-    return distances, means[on_image]
+        # parallel lines; the shape of cols and rows is (width, points)
+        offsets = np.arange(width) - (width - 1) / 2
+        step = perpendicular_step(start * size, end * size, size) / size
+        positions = positions + offsets[:, None, None] * step
+        cols, rows = np.moveaxis(np.rint(positions).astype(int), -1, 0)
+
+        inside = (cols >= 0) & (cols < lsx[2]) & (rows >= 0) & (rows < lsy[2])
+        on_image = inside[width // 2]  # the line itself
+        distances = distances[on_image]
+        self.distances = distances - distances[0] if len(distances) else distances
+
+        # samples are values that are averaged
+        samples = inside & on_image
+        shape = (lsy[2], lsx[2])
+        weights = INTERPOLATIONS[interpolation]
+        if weights is not None:
+            sample, rows, cols, weight = interpolation_weights(
+                *positions[samples].T, shape, weights
+            )
+        else:
+            # with sloped lines neighbouring offsets can hit the same pixel: use it once
+            samples[1:] &= (cols[1:] != cols[:-1]) | (rows[1:] != rows[:-1])
+            rows, cols = rows[samples], cols[samples]
+            sample, weight = np.arange(len(rows)), np.ones(len(rows))
+
+        pixels, pixel = np.unique(rows * lsx[2] + cols, return_inverse=True)
+        self.rows, self.cols = np.divmod(pixels, lsx[2])
+
+        # sparse matrices: values of samples from pixels, sums of samples for points
+        n_samples = np.count_nonzero(samples)
+        self._interpolate = sp.csr_matrix(
+            (weight, (sample, pixel)), shape=(n_samples, len(pixels))
+        )
+        point = (np.cumsum(on_image) - 1)[np.nonzero(samples)[1]]
+        self._sum = sp.csr_matrix(
+            (np.ones(n_samples), (point, np.arange(n_samples))),
+            shape=(len(self.distances), n_samples),
+        )
+
+    def profile(self, values):
+        """(Averaged) values along the line.
+
+        :param values: array (pixels, images) with values of pixels in self.rows and
+            self.cols. A sample is unknown if any of its pixels is unknown; averages
+            ignore unknown samples.
+        :return: array (points, images)
+        """
+        out = np.full((len(self.distances), values.shape[1]), np.nan)
+        unknown = np.isnan(values)
+        with_unknown = unknown.any(axis=0)
+
+        # without unknown values everything can be computed in a single step
+        counts = self._sum.sum(axis=1).A1
+        known = np.flatnonzero(~with_unknown)
+        total = (self._sum @ self._interpolate) @ values[:, known]
+        out[:, known] = total / counts[:, None]
+
+        # the rest needs values of all samples: work in parts to limit memory
+        needs = (self._interpolate != 0).astype(float)
+        rest = np.flatnonzero(with_unknown)
+        step = max(1, self.MAX_CHUNK // max(1, needs.shape[0]))
+        for i in range(0, len(rest), step):
+            part = rest[i : i + step]
+            use = (needs @ unknown[:, part].astype(float)) == 0
+            samples = self._interpolate @ np.nan_to_num(values[:, part])
+            with np.errstate(invalid="ignore"):  # no known samples
+                out[:, part] = (self._sum @ (samples * use)) / (self._sum @ use)
+        return out
 
 
 # New
@@ -272,20 +323,34 @@ class PolaritonImagePlot(BasicImagePlot):
         ends = [self.line.mapToParent(p) for p in self.line.listPoints()]
         return [(p.x(), p.y()) for p in ends]
 
-    # New: profile of the image that is currently shown
-    def line_profile(self, points=None, interpolation="Round"):
+    # New
+    def line_sampler(self, **kwargs):
+        """LineSampler for the current line, or None if there is nothing to sample."""
         if not self.lsx or not self.lsy:
             return None
-        image = self.img.image[:, :, 0]
-        return extract_line_profile(
-            image,
-            self.lsx,
-            self.lsy,
-            *self.line_ends(),
-            width=self.profile_width,
-            points=points,
-            interpolation=interpolation,
+        sampler = LineSampler(
+            *(self.lsx, self.lsy, *self.line_ends()), width=self.profile_width, **kwargs
         )
+        return sampler if len(sampler.distances) else None
+
+    # New: profile of the image that is currently shown
+    def image_profile(self, sampler):
+        """Array (points, 1)"""
+        return sampler.profile(self.img.image[sampler.rows, sampler.cols, :1])
+
+    # New: profiles for other columns of the same data
+    def data_profiles(self, sampler, columns):
+        """Array (points, columns); columns are indices of attributes."""
+        # rows of the data for each pixel, positioned as in BasicImagePlot.draw
+        valid = np.flatnonzero(self.data_valid_positions)
+        data_rows = np.full((self.lsy[2], self.lsx[2]), -1)
+        data_rows[tuple(self.data_imagepixels[valid].T)] = valid
+
+        data_rows = data_rows[sampler.rows, sampler.cols]
+        values = np.full((len(data_rows), len(columns)), np.nan)
+        has_data = data_rows >= 0
+        values[has_data] = np.asarray(self.data.X[data_rows[has_data]])[:, columns]
+        return sampler.profile(values)
 
 
 class ProfilePlot(CurvePlotHyper):
@@ -298,7 +363,7 @@ class ProfilePlot(CurvePlotHyper):
 
 class OWPolariton(OWWidget):
     name = "Polariton"
-    description = "Show an image of a single feature and a profile along a line."
+    description = "Show an image of a single feature and extract profiles along a line."
     icon = "icons/polariton.svg"
     priority = 1020
 
@@ -341,6 +406,7 @@ class OWPolariton(OWWidget):
         super().__init__()
 
         self.data = None
+        self.output_state = None  # New: see output_line_profile()
 
         # Source: owhyper.OWHyper.__init__ (image above curves in a splitter),
         # without the integration lines and the trace plot
@@ -471,32 +537,31 @@ class OWPolariton(OWWidget):
     def update_feature_value(self):
         self.imageplot.update_view()
 
-    # New: a table with a single row, where features are distances along the line.
-    # Meta "wn" is the feature (its name, a number for spectra) shown in the image.
-    def line_profile_table(self):
-        profile = self.imageplot.line_profile(
-            points=self.resolution if self.fix_resolution else None,
-            interpolation=self.interpolation,
-        )
-        if profile is None or not len(profile[0]):
-            return None
-        distances, values = profile
-
-        wn = self.attr_value.name
+    # New: features of the table are distances along the line. Meta "wn" is the feature
+    # (its name, a number for spectra) from which the values were extracted.
+    @staticmethod
+    def profile_table(distances, profiles, names):
         try:
-            wn, wn_var = float(wn), ContinuousVariable("wn")
-        except ValueError:  # not a spectral feature
-            wn_var = StringVariable("wn")
+            wn, wn_var = [float(n) for n in names], ContinuousVariable("wn")
+        except ValueError:  # not all are spectral features
+            wn, wn_var = names, StringVariable("wn")
 
         # %g because %f would make equal names for coordinates in meters
         features = [ContinuousVariable(f"{d:.10g}") for d in distances]
         out = Table.from_numpy(
             Domain(features, None, [wn_var]),
-            X=values[None, :],
-            metas=np.array([[wn]], dtype=object),
+            X=profiles.T,
+            metas=np.array(wn, dtype=object)[:, None],
         )
         out.name = "Line profile"
         return out
+
+    # New
+    def line_sampler(self):
+        return self.imageplot.line_sampler(
+            points=self.resolution if self.fix_resolution else None,
+            interpolation=self.interpolation,
+        )
 
     # New
     def update_profile_width(self):
@@ -515,11 +580,39 @@ class OWPolariton(OWWidget):
         # Source: owhyper.OWHyper.draw_trace also sets None first. This rescales
         # the plot, which is needed because features have different value ranges.
         self.curveplot.set_data(None)
-        self.curveplot.set_data(self.line_profile_table())
+        sampler = self.line_sampler()
+        if sampler is not None:
+            profile = self.imageplot.image_profile(sampler)
+            names = [self.attr_value.name]
+            table = self.profile_table(sampler.distances, profile, names)
+            self.curveplot.set_data(table)
 
-    # New
+    # New: profiles of all features, one per row
     def output_line_profile(self):
-        self.Outputs.line_profile.send(self.line_profile_table())
+        sampler = self.line_sampler()
+        attributes = self.data.domain.attributes if self.data is not None else []
+        columns = [i for i, a in enumerate(attributes) if a.is_continuous]
+        if sampler is None or not columns:
+            self.output_state = None
+            self.Outputs.line_profile.send(None)
+            return
+
+        # The output does not depend on the shown feature: do not send it again if
+        # only that changed. New data resets output_state.
+        plot = self.imageplot
+        state = (
+            *(plot.attr_x, plot.attr_y, plot.line_ends()),
+            *(self.profile_width, self.interpolation),
+            *(self.fix_resolution, self.resolution),
+        )
+        if state == self.output_state:
+            return
+        self.output_state = state
+
+        profiles = plot.data_profiles(sampler, columns)
+        names = [attributes[i].name for i in columns]
+        table = self.profile_table(sampler.distances, profiles, names)
+        self.Outputs.line_profile.send(table)
 
     # Source: owhyper.OWHyper.set_data, without integrals, visible images
     # and selection
@@ -543,6 +636,7 @@ class OWPolariton(OWWidget):
             # to generate valid interface even if context was not loaded
             self.contextAboutToBeOpened.emit([data])
         self.data = data
+        self.output_state = None
         self.imageplot.set_data(data)
         self.imageplot.update_view()
 

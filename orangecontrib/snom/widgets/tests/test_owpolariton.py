@@ -13,8 +13,8 @@ from Orange.widgets.tests.utils import simulate
 
 from orangecontrib.snom.widgets.owpolariton import (
     INTERPOLATIONS,
+    LineSampler,
     OWPolariton,
-    extract_line_profile,
 )
 
 
@@ -23,7 +23,14 @@ def wait_for_image(widget, timeout=5000):
     assert spy.wait(timeout), "Failed update image in the specified timeout"
 
 
-class TestExtractLineProfile(unittest.TestCase):
+def extract_line_profile(image, *args, **kwargs):
+    """Distances and values for a single image"""
+    sampler = LineSampler(*args, **kwargs)
+    values = image[sampler.rows, sampler.cols]
+    return sampler.distances, sampler.profile(values[:, None])[:, 0]
+
+
+class TestLineSampler(unittest.TestCase):
     # pixels are 2 wide and 1 high
     image = np.arange(12.0).reshape(3, 4)
     lsx = (10, 16, 4)
@@ -191,6 +198,32 @@ class TestExtractLineProfile(unittest.TestCase):
                 np.testing.assert_allclose(values[~affected], 1)
 
 
+    def test_many_images(self):
+        """Images do not influence each other, with and without unknown values."""
+        random = np.random.RandomState(0)
+        images = random.rand(9, 11, 6)
+        images[random.rand(9, 11) < 0.1, 1] = np.nan
+        images[random.rand(9, 11) < 0.3, 3] = np.nan
+        images[:, :, 4] = np.nan
+        for interpolation in INTERPOLATIONS:
+            line = ((0, 10, 11), (0, 8, 9), (1, 7), (9, 2))
+            kwargs = {"width": 5, "points": 40, "interpolation": interpolation}
+            sampler = LineSampler(*line, **kwargs)
+            values = images[sampler.rows, sampler.cols]
+            for chunk in [sampler.MAX_CHUNK, 1]:
+                sampler.MAX_CHUNK = chunk
+                with self.subTest(interpolation, chunk=chunk):
+                    profiles = sampler.profile(values)
+                    self.assertEqual(profiles.shape, (40, 6))
+                    self.assertFalse(np.isnan(profiles[:, [0, 2, 5]]).any())
+                    self.assertTrue(np.isnan(profiles[:, 4]).all())
+                    for i in range(6):
+                        _, single = extract_line_profile(
+                            images[:, :, i], *line, **kwargs
+                        )
+                        np.testing.assert_allclose(profiles[:, i], single)
+
+
 class TestOWPolariton(WidgetTest):
     @classmethod
     def setUpClass(cls):
@@ -271,13 +304,15 @@ class TestOWPolariton(WidgetTest):
         line.stateChangeFinished()
 
     def assert_profile(self, rows, feature):
-        """Test the output and the plot."""
+        """Test the output (all features) and the plot (the shown feature)."""
         out = self.get_output("Line profile")
-        np.testing.assert_equal(out.X, self.mosaic.X[rows, feature][None, :])
+        np.testing.assert_equal(out.X, self.mosaic.X[rows].T)
         self.assertEqual([m.name for m in out.domain.metas], ["wn"])
-        name = self.mosaic.domain.attributes[feature].name
-        self.assertEqual(out[0]["wn"], float(name))
-        np.testing.assert_equal(self.widget.curveplot.data.X, out.X)
+        names = [float(a.name) for a in self.mosaic.domain.attributes]
+        np.testing.assert_equal(out.get_column("wn"), names)
+        shown = self.widget.curveplot.data
+        np.testing.assert_equal(shown.X, out.X[[feature]])
+        self.assertEqual(shown[0]["wn"], names[feature])
 
     def pixels(self, **fixed):
         """Rows of the data in the given image column or row, ordered"""
@@ -329,7 +364,7 @@ class TestOWPolariton(WidgetTest):
         # while dragging, only the plot changes
         line.movePoint(line.getHandles()[1], (np.unique(x)[1], y[1]), finish=False)
         self.assertEqual(self.widget.curveplot.data.X.shape, (1, 2))
-        self.assertEqual(self.get_output("Line profile").X.shape, (1, 8))
+        self.assertEqual(self.get_output("Line profile").X.shape, (9, 8))
         line.stateChangeFinished()
         self.assert_profile(self.pixels(map_x=1)[:2], 0)
 
@@ -370,9 +405,8 @@ class TestOWPolariton(WidgetTest):
         pixel = plot.plot.vb.viewPixelSize()[0]
         np.testing.assert_allclose(plot.line_ends()[1], target, atol=3 * pixel)
         self.assertEqual(plot.plot.vb.viewRange(), view_range)
-        distances, _ = plot.line_profile()
         out = self.get_output("Line profile")
-        self.assertEqual(out.X.shape, (1, len(distances)))
+        self.assertEqual(out.X.shape, (9, len(plot.line_sampler().distances)))
 
     def test_edited_line_is_kept(self):
         self.send_signal("Data", self.mosaic)
@@ -416,14 +450,14 @@ class TestOWPolariton(WidgetTest):
 
         def expected(*rows):
             rows = [self.pixels(map_y=r) for r in rows]
-            return np.mean([self.mosaic.X[r, 0] for r in rows], axis=0)[None, :]
+            return np.mean([self.mosaic.X[r] for r in rows], axis=0).T
 
         # the line is in row 4
         spin = self.widget.profile_width_spin
         spin.setValue(3)
         out = self.get_output("Line profile")
         np.testing.assert_allclose(out.X, expected(3, 4, 5))
-        np.testing.assert_equal(self.widget.curveplot.data.X, out.X)
+        np.testing.assert_allclose(self.widget.curveplot.data.X, out.X[:1])
 
         # the band is 3 pixels high and as long as the line
         band = line.mapToParent(line.band()).boundingRect()
@@ -452,22 +486,22 @@ class TestOWPolariton(WidgetTest):
         self.send_signal("Data", self.mosaic)
         wait_for_image(self.widget)
         natural = self.get_output("Line profile")
-        self.assertEqual(natural.X.shape, (1, 4))
+        self.assertEqual(natural.X.shape, (9, 4))
         w = self.widget
         self.assertFalse(w.resolution_spin.isEnabled())
 
         def output():
             out = self.get_output("Line profile")
-            np.testing.assert_equal(w.curveplot.data.X, out.X)
+            np.testing.assert_allclose(w.curveplot.data.X, out.X[:1])
             return out
 
         w.fix_resolution_cb.click()
         self.assertTrue(w.resolution_spin.isEnabled())
-        self.assertEqual(output().X.shape, (1, 500))
+        self.assertEqual(output().X.shape, (9, 500))
         w.resolution_spin.setValue(31)
         out = output()
-        self.assertEqual(out.X.shape, (1, 31))
-        self.assertEqual(out[0]["wn"], natural[0]["wn"])
+        self.assertEqual(out.X.shape, (9, 31))
+        np.testing.assert_equal(out.metas, natural.metas)
         np.testing.assert_equal(out.X[:, ::10], natural.X)
         self.assertEqual(set(out.X[0]), set(natural.X[0]))
 
@@ -501,6 +535,56 @@ class TestOWPolariton(WidgetTest):
         self.send_signal("Data", data)
         wait_for_image(self.widget)
         self.assertEqual(self.get_output("Line profile")[0]["wn"], "O3P")
+
+    def test_output_only_when_changed(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        out = self.get_output("Line profile")
+        # the shown feature does not influence the output
+        simulate.combobox_activate_index(self.widget.feature_value, 5)
+        wait_for_image(self.widget)
+        self.assertIs(self.get_output("Line profile"), out)
+        # new data has to, even if the line is the same
+        data = self.mosaic.copy()
+        with data.unlocked():
+            data.X += 1
+        self.send_signal("Data", data)
+        wait_for_image(self.widget)
+        np.testing.assert_equal(self.get_output("Line profile").X, out.X + 1)
+
+    def test_output_incomplete_data(self):
+        """Missing pixels, unknown values and positions, and shuffled rows."""
+        row = self.pixels(map_y=4)
+        keep = np.setdiff1d(np.arange(len(self.mosaic)), row[2])
+        data = self.mosaic[np.random.RandomState(0).permutation(keep)].copy()
+        x, y = data.get_column("map_x"), data.get_column("map_y")
+        line_y = np.unique(self.mosaic.get_column("map_y"))[4]
+        first = np.flatnonzero((y == line_y) & (x == x.min()))[0]
+        other = np.flatnonzero(y != line_y)[0]
+        with data.unlocked():
+            data.X[first, 3] = np.nan
+            data[other, "map_x"] = np.nan
+        self.send_signal("Data", data)
+        wait_for_image(self.widget)
+        expected = self.mosaic.X[row].T.copy()
+        expected[:, 2] = np.nan
+        expected[3, 0] = np.nan
+        np.testing.assert_equal(self.get_output("Line profile").X, expected)
+
+    def test_output_features(self):
+        # only continuous attributes are used, regardless of what is shown
+        iris = Table("iris.tab")
+        a, cls = iris.domain.attributes, iris.domain.class_var
+        self.send_signal("Data", iris.transform(Domain([a[2], cls, a[3]], None, a[:2])))
+        wait_for_image(self.widget)
+        out = self.get_output("Line profile")
+        self.assertEqual([d["wn"] for d in out], ["petal length", "petal width"])
+
+        # a meta is shown and there are no attributes
+        self.send_signal("Data", iris.transform(Domain([], None, a)))
+        wait_for_image(self.widget)
+        self.assertIsNotNone(self.widget.curveplot.data)
+        self.assertIsNone(self.get_output("Line profile"))
 
     def test_curveplot_draws(self):
         # a class variable must not be offered for colors: the profile lacks it
