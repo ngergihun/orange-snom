@@ -2,8 +2,10 @@ import unittest
 
 import numpy as np
 
-from AnyQt.QtCore import QPointF
-from AnyQt.QtTest import QSignalSpy
+from AnyQt.QtCore import QEvent, QPointF, Qt
+from AnyQt.QtGui import QMouseEvent
+from AnyQt.QtTest import QSignalSpy, QTest
+from AnyQt.QtWidgets import QApplication
 
 from Orange.data import Domain, Table
 from Orange.widgets.tests.base import WidgetTest
@@ -102,16 +104,15 @@ class TestOWPolariton(WidgetTest):
         values = self.widget.imageplot.data_values
         np.testing.assert_equal(values, self.mosaic.X[:, 5:6])
 
-    def test_no_other_selection(self):
+    def test_no_selection(self):
         self.send_signal("Data", self.mosaic)
         wait_for_image(self.widget)
         plot = self.widget.imageplot
-        texts = [a.text() for a in plot.actions()]
-        self.assertIn("Line profile", texts)
-        self.assertFalse([t for t in texts if "Select" in t or "Trace" in t])
+        texts = " ".join(a.text() for a in plot.actions())
+        for text in ["Select", "Trace", "Line"]:
+            self.assertNotIn(text, texts)
         plot.select_by_click(QPointF(*plot.data_points[3]))
         self.assertFalse(np.any(plot.selection_group))
-        self.assertIsNone(self.widget.curveplot.data)
 
     def test_old_settings(self):
         """Settings from the time when pixels and colors could be selected."""
@@ -135,59 +136,157 @@ class TestOWPolariton(WidgetTest):
         self.send_signal("Data", self.mosaic, widget=widget)
         self.assertEqual(widget.attr_value, self.mosaic.domain.attributes[5])
 
-    def draw_line(self, start, end):
-        """Draw a line in the same way as a user does."""
-        plot = self.widget.imageplot
-        action = next(a for a in plot.actions() if a.text() == "Line profile")
-        action.trigger()
-        plot.plot.vb.current_selection = [QPointF(*start)]
-        plot.plot.vb._add_selection_point(QPointF(*end))
+    def move_line(self, start, end):
+        """Move ends of the line in the same way as dragging them does."""
+        line = self.widget.imageplot.line
+        for handle, pos in zip(line.getHandles(), [start, end], strict=True):
+            line.movePoint(handle, pos, finish=False)
+        line.stateChangeFinished()
 
-    def column(self):
-        """Indices of rows in the first image column, ordered by y"""
-        x = self.mosaic.get_column("map_x")
-        y = self.mosaic.get_column("map_y")
-        ind = np.flatnonzero(x == x.min())
-        return ind[np.argsort(y[ind])], x.min(), np.sort(y[ind])
+    def assert_profile(self, rows, feature):
+        """Test the output and the plot."""
+        out = self.get_output("Line profile")
+        np.testing.assert_equal(out.X, self.mosaic.X[rows, feature][None, :])
+        self.assertEqual([m.name for m in out.domain.metas], ["wn"])
+        name = self.mosaic.domain.attributes[feature].name
+        self.assertEqual(out[0]["wn"], float(name))
+        np.testing.assert_equal(self.widget.curveplot.data.X, out.X)
 
-    def test_line_profile(self):
+    def pixels(self, **fixed):
+        """Rows of the data in the given image column or row, ordered"""
+        ((name, index),) = fixed.items()
+        other = {"map_x": "map_y", "map_y": "map_x"}[name]
+        values = self.mosaic.get_column(name)
+        rows = np.flatnonzero(values == np.unique(values)[index])
+        return rows[np.argsort(self.mosaic.get_column(other)[rows])]
+
+    def test_line_on_data(self):
+        self.assertFalse(self.widget.imageplot.line.isVisible())
+        self.assertIsNone(self.widget.curveplot.data)
         self.send_signal("Data", self.mosaic)
         wait_for_image(self.widget)
+        self.assertTrue(self.widget.imageplot.line.isVisible())
+        # there are 8 rows: a line at 3.5 is rounded to 4
+        self.assert_profile(self.pixels(map_y=4), 0)
+        x = np.unique(self.mosaic.get_column("map_x"))
+        distances = self.get_output("Line profile").domain.attributes
+        distances = [float(a.name) for a in distances]
+        np.testing.assert_allclose(distances, x - x[0], atol=1e-3)
+
+        self.send_signal("Data", None)
+        wait_for_image(self.widget)
+        self.assertFalse(self.widget.imageplot.line.isVisible())
         self.assertIsNone(self.get_output("Line profile"))
+        self.assertIsNone(self.widget.curveplot.data)
 
-        ind, x, y = self.column()
-        self.draw_line((x, y[0]), (x, y[-1]))
+    def test_line_on_single_column(self):
+        rows = self.pixels(map_x=1)
+        self.send_signal("Data", self.mosaic[rows])
+        wait_for_image(self.widget)
+        self.assert_profile(rows, 0)
+
+    def test_edit_line(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        line = self.widget.imageplot.line
+        column = self.pixels(map_x=0)
+        x = self.mosaic.get_column("map_x")
+        y = self.mosaic.get_column("map_y")[column]
+        self.move_line((x.min(), y[0]), (x.min(), y[-1]))
+        self.assert_profile(column, 0)
+
+        # move the whole line to the next column
+        line.translate((np.unique(x)[1] - x.min(), 0))
+        self.assert_profile(self.pixels(map_x=1), 0)
+
+        # while dragging, only the plot changes
+        line.movePoint(line.getHandles()[1], (np.unique(x)[1], y[1]), finish=False)
+        self.assertEqual(self.widget.curveplot.data.X.shape, (1, 2))
+        self.assertEqual(self.get_output("Line profile").X.shape, (1, 8))
+        line.stateChangeFinished()
+        self.assert_profile(self.pixels(map_x=1)[:2], 0)
+
+    def test_drag_with_mouse(self):
+        """Dragging has to move the line and not the image."""
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        self.widget.show()
+        plot = self.widget.imageplot
+        view = plot.plotview
+        QTest.qWait(100)  # for the layout
+        view_range = plot.plot.vb.viewRange()
+        column = self.pixels(map_x=0)
+        target = plot.data_points[column[-1]]
+
+        def to_widget(x, y):
+            return view.mapFromScene(plot.plot.vb.mapViewToScene(QPointF(x, y)))
+
+        start = to_widget(*plot.line_ends()[1])
+        end = to_widget(*target)
+        QTest.mouseMove(view.viewport(), start)
+        QTest.mousePress(view.viewport(), Qt.LeftButton, pos=start)
+        for part in np.linspace(0.1, 1, 10):
+            pos = start + (end - start) * part
+            event = QMouseEvent(
+                QEvent.MouseMove,
+                QPointF(pos),
+                QPointF(view.viewport().mapToGlobal(pos)),
+                Qt.NoButton,
+                Qt.LeftButton,
+                Qt.NoModifier,
+            )
+            QApplication.sendEvent(view.viewport(), event)
+            QTest.qWait(20)
+        QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=end)
+        self.widget.hide()
+
+        pixel = plot.plot.vb.viewPixelSize()[0]
+        np.testing.assert_allclose(plot.line_ends()[1], target, atol=3 * pixel)
+        self.assertEqual(plot.plot.vb.viewRange(), view_range)
+        distances, _ = plot.line_profile()
         out = self.get_output("Line profile")
-        attributes = self.mosaic.domain.attributes
-        np.testing.assert_equal(out.X, self.mosaic.X[ind, 0][None, :])
-        distances = [float(a.name) for a in out.domain.attributes]
-        np.testing.assert_allclose(distances, y - y[0], atol=1e-3)
-        self.assertEqual([m.name for m in out.domain.metas], ["wn"])
-        self.assertEqual(out[0]["wn"], float(attributes[0].name))
-        # the line does not select pixels
-        self.assertFalse(np.any(self.widget.imageplot.selection_group))
+        self.assertEqual(out.X.shape, (1, len(distances)))
 
-        # the same line is used for the newly shown feature
+    def test_edited_line_is_kept(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        column = self.pixels(map_x=0)
+        points = self.widget.imageplot.data_points[column]
+        self.move_line(points[0], points[-1])
+
+        # new feature; the plot has to be rescaled
         simulate.combobox_activate_index(self.widget.feature_value, 5)
         wait_for_image(self.widget)
-        out = self.get_output("Line profile")
-        np.testing.assert_equal(out.X, self.mosaic.X[ind, 5][None, :])
-        self.assertEqual(out[0]["wn"], float(attributes[5].name))
+        self.assert_profile(column, 5)
+        self.assertTrue(self.widget.curveplot.rescale_next)
 
-    def test_line_profile_cleared(self):
-        _, x, y = self.column()
-        for change in [
-            lambda: self.send_signal("Data", self.mosaic),
-            lambda: self.send_signal("Data", None),
-            self.widget.imageplot.update_attr,
-        ]:
-            self.send_signal("Data", self.mosaic)
-            wait_for_image(self.widget)
-            self.draw_line((x, y[0]), (x, y[-1]))
-            self.assertIsNotNone(self.get_output("Line profile"))
-            change()
-            wait_for_image(self.widget)
-            self.assertIsNone(self.get_output("Line profile"))
+        # new data with the same pixels
+        self.send_signal("Data", self.mosaic.copy())
+        wait_for_image(self.widget)
+        self.assert_profile(column, 5)
+
+        # different pixels: a new line
+        self.send_signal("Data", self.mosaic[self.pixels(map_x=1)])
+        wait_for_image(self.widget)
+        self.assert_profile(self.pixels(map_x=1), 5)
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        self.assert_profile(self.pixels(map_y=4), 5)
+
+        # different axes: a new line
+        self.move_line(points[0], points[-1])
+        imageplot = self.widget.imageplot
+        imageplot.attr_x, imageplot.attr_y = imageplot.attr_y, imageplot.attr_x
+        imageplot.update_attr()
+        wait_for_image(self.widget)
+        self.assert_profile(self.pixels(map_x=2), 5)
+
+    def test_line_outside(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        self.move_line((-1e4, -1e4), (-2e4, -1e4))
+        self.assertIsNone(self.get_output("Line profile"))
+        self.assertIsNone(self.widget.curveplot.data)
 
     def test_line_profile_not_a_number(self):
         data = Table("whitelight.gsf")
@@ -195,38 +294,7 @@ class TestOWPolariton(WidgetTest):
         data = data.transform(Domain([renamed], None, data.domain.metas))
         self.send_signal("Data", data)
         wait_for_image(self.widget)
-        points = self.widget.imageplot.data_points
-        self.draw_line(points[0], points[-1])
         self.assertEqual(self.get_output("Line profile")[0]["wn"], "O3P")
-
-    def test_curveplot_shows_only_profile(self):
-        curveplot = self.widget.curveplot
-        self.send_signal("Data", self.mosaic)
-        wait_for_image(self.widget)
-        self.assertIsNone(curveplot.data)
-
-        ind, x, y = self.column()
-        self.draw_line((x, y[0]), (x, y[-1]))
-        self.assertIs(curveplot.data, self.get_output("Line profile"))
-        np.testing.assert_allclose(curveplot.data_x, y - y[0], atol=1e-3)
-
-        # also after the shown feature changes; the plot has to be rescaled
-        simulate.combobox_activate_index(self.widget.feature_value, 5)
-        wait_for_image(self.widget)
-        self.assertIs(curveplot.data, self.get_output("Line profile"))
-        np.testing.assert_equal(curveplot.data.X, self.mosaic.X[ind, 5][None, :])
-        self.assertTrue(curveplot.rescale_next)
-
-        self.widget.imageplot.update_attr()  # clears the line
-        self.assertIsNone(curveplot.data)
-
-        for data in [self.mosaic, None]:
-            self.send_signal("Data", self.mosaic)
-            wait_for_image(self.widget)
-            self.draw_line((x, y[0]), (x, y[-1]))
-            self.assertIsNotNone(curveplot.data)
-            self.send_signal("Data", data)
-            self.assertIsNone(curveplot.data)
 
     def test_curveplot_draws(self):
         # a class variable must not be offered for colors: the profile lacks it
@@ -242,7 +310,6 @@ class TestOWPolariton(WidgetTest):
         wait_for_image(self.widget)
         for show in [curveplot.show_average, curveplot.show_individual]:
             show()
-            spy = QSignalSpy(curveplot.graph_shown)
-            self.draw_line((5, 3), (6, 3))
-            self.assertTrue(len(spy) or spy.wait(5000))
-            self.assertTrue(curveplot.curves)
+            self.move_line((5, 3), (6, 3))
+            self.assertFalse(curveplot.curves)  # drawn in a thread
+            self.process_events(until=lambda: curveplot.curves)

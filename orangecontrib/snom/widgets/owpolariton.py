@@ -7,8 +7,8 @@ orangecontrib.spectroscopy.widgets. Parts marked with "New:" were written for th
 widget.
 """
 
-from AnyQt.QtCore import Qt, pyqtSignal as Signal
-from AnyQt.QtWidgets import QAction, QSplitter
+from AnyQt.QtCore import Qt
+from AnyQt.QtWidgets import QSplitter
 
 # AnyQt has to be imported before pyqtgraph: otherwise pyqtgraph chooses the Qt
 # binding, which could be one that AnyQt does not support (PySide6)
@@ -81,68 +81,72 @@ class PolaritonImagePlot(BasicImagePlot):
 
     selection_group_saved = None  # New: not a setting, pixels can not be selected
 
-    line_changed = Signal()  # New: for the line profile
-
     def __init__(self, parent):
         super().__init__(parent)
         # Source: owoverlay.AImagePlot; RGB is not needed for a single feature
         self.rgb_settings_box.hide()
 
-        # New: the line of the line profile, which stays visible after drawing
-        self.line = None  # ((x1, y1), (x2, y2)) in image coordinates
-        self.line_item = pg.PlotCurveItem(pen=pg.mkPen("r", width=2))
-        self.line_item.setZValue(1e6)  # above the image
-        self.plot.addItem(self.line_item, ignoreBounds=True)
+        # New: the line of the line profile. It can be edited by dragging its ends or
+        # moved as a whole.
+        self.line = pg.LineSegmentROI(
+            [(0, 0), (1, 1)],
+            pen=pg.mkPen("r", width=2),
+            hoverPen=pg.mkPen("y", width=2),
+            handlePen=pg.mkPen("r", width=2),
+            handleHoverPen=pg.mkPen("y", width=2),
+            rotatable=False,  # disables dragging with modifier keys
+            resizable=False,
+        )
+        self.line.setZValue(1e6)  # above the image
+        self.line.hide()
+        self.line_grid = None  # image grid for which the line was placed
+        self.plot.addItem(self.line, ignoreBounds=True)
+        self.image_updated.connect(self.init_line)
 
-        # New: the default tooltip describes modifier keys for selecting pixels
-        vb = self.plot.vb
-        vb.update_selection_tooltip()  # creates tiptexts
-        tip = "<center>Click the start and the end of the line</center>"
-        vb.tiptexts = dict.fromkeys(vb.tiptexts, tip)
-
-    # Source: the "Trace line" action from owhyper.ImageSelectionMixin, renamed. Actions
-    # that select pixels (rectangle, polygon) are left out.
-    def add_selection_actions(self, menu):
-        line = QAction("Line profile", self, triggered=self.plot.vb.set_mode_select)
-        line.setShortcuts([Qt.Key_L])
-        line.setShortcutContext(Qt.WidgetWithChildrenShortcut)
-        self.addAction(line)
-        if menu:
-            menu.addAction(line)
+    # Source: owoverlay.AImagePlot; no actions for selecting pixels
+    def add_selection_actions(self, _):
+        pass
 
     # New: turns off selecting pixels with a click
     def select_by_click(self, pos):
         pass
 
-    # New: replaces owhyper.ImageSelectionMixin.select_line, which is called when the
-    # user draws a line. It does not select pixels.
-    def select_line(self, p1, p2):
-        if self.data and self.lsx and self.lsy:
-            self.set_line(((p1.x(), p1.y()), (p2.x(), p2.y())))
+    # New: place the line when an image is shown. An edited line is kept if the image
+    # has the same pixels as before, for example, if only the feature changed.
+    def init_line(self):
+        has_image = bool(self.lsx and self.lsy)
+        self.line.setVisible(has_image)
+        grid = (self.attr_x, self.attr_y, self.lsx, self.lsy)
+        if not has_image or grid == self.line_grid:
+            return
+        self.line_grid = grid
+        x1, x2, columns = self.lsx
+        y1, y2, _ = self.lsy
+        if columns > 1:  # horizontal, through the middle of the image
+            y1 = y2 = (y1 + y2) / 2
+        self.set_line((x1, y1), (x2, y2))
 
     # New
-    def set_line(self, line):
-        self.line = line
-        x, y = zip(*line, strict=True) if line is not None else ([], [])
-        self.line_item.setData(x=np.array(x), y=np.array(y))
-        self.line_changed.emit()
+    def set_line(self, start, end):
+        """Set line ends (x, y) in image coordinates without emitting signals."""
+        blocked = self.line.blockSignals(True)
+        self.line.setState(
+            {"pos": (0, 0), "size": (1, 1), "angle": 0, "points": [start, end]}
+        )
+        self.line.blockSignals(blocked)
+
+    # New
+    def line_ends(self):
+        """Line ends (x, y) in image coordinates."""
+        ends = [self.line.mapToParent(p) for p in self.line.listPoints()]
+        return [(p.x(), p.y()) for p in ends]
 
     # New: profile of the image that is currently shown
     def line_profile(self):
-        if self.line is None or not self.lsx or not self.lsy:
+        if not self.lsx or not self.lsy:
             return None
         image = self.img.image[:, :, 0]
-        return extract_line_profile(image, self.lsx, self.lsy, *self.line)
-
-    # New: a line is only valid for the data and axes on which it was drawn
-    def set_data(self, data):
-        super().set_data(data)
-        self.set_line(None)
-
-    # New: see set_data
-    def update_attr(self):
-        self.set_line(None)
-        super().update_attr()
+        return extract_line_profile(image, self.lsx, self.lsy, *self.line_ends())
 
 
 class ProfilePlot(CurvePlotHyper):
@@ -198,9 +202,12 @@ class OWPolariton(OWWidget):
         splitter = QSplitter(self)
         splitter.setOrientation(Qt.Vertical)
         self.imageplot = PolaritonImagePlot(self)
-        # New: image_updated also updates the profile when the shown feature changes
-        self.imageplot.line_changed.connect(self.update_line_profile)
-        self.imageplot.image_updated.connect(self.update_line_profile)
+        # New: plot the profile while the line is being moved, but only output it when
+        # the move is finished. A new image (data, feature or axes) updates both.
+        self.imageplot.line.sigRegionChanged.connect(self.plot_line_profile)
+        self.imageplot.line.sigRegionChangeFinished.connect(self.output_line_profile)
+        self.imageplot.image_updated.connect(self.plot_line_profile)
+        self.imageplot.image_updated.connect(self.output_line_profile)
         self.curveplot = ProfilePlot(self)
         self.curveplot.plot.vb.x_padding = 0.005  # so that lines are not hidden
         splitter.addWidget(self.imageplot)
@@ -297,14 +304,16 @@ class OWPolariton(OWWidget):
         out.name = "Line profile"
         return out
 
-    # New: output and plot the profile; there is nothing to show without a line
-    def update_line_profile(self):
-        profile = self.line_profile_table()
-        self.Outputs.line_profile.send(profile)
+    # New
+    def plot_line_profile(self):
         # Source: owhyper.OWHyper.draw_trace also sets None first. This rescales
         # the plot, which is needed because features have different value ranges.
         self.curveplot.set_data(None)
-        self.curveplot.set_data(profile)
+        self.curveplot.set_data(self.line_profile_table())
+
+    # New
+    def output_line_profile(self):
+        self.Outputs.line_profile.send(self.line_profile_table())
 
     # Source: owhyper.OWHyper.set_data, without integrals, visible images
     # and selection
@@ -328,7 +337,7 @@ class OWPolariton(OWWidget):
             # to generate valid interface even if context was not loaded
             self.contextAboutToBeOpened.emit([data])
         self.data = data
-        self.imageplot.set_data(data)  # also clears the line and its profile
+        self.imageplot.set_data(data)
         self.imageplot.update_view()
 
     # Source: owhyper.OWHyper
