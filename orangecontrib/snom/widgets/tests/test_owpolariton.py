@@ -28,8 +28,10 @@ class TestExtractLineProfile(unittest.TestCase):
     lsx = (10, 16, 4)
     lsy = (0, 2, 3)
 
-    def extract(self, start, end):
-        return extract_line_profile(self.image, self.lsx, self.lsy, start, end)
+    def extract(self, start, end, **kwargs):
+        return extract_line_profile(
+            self.image, self.lsx, self.lsy, start, end, **kwargs
+        )
 
     def test_horizontal(self):
         distances, values = self.extract((10.3, 1.2), (15.8, 0.9))
@@ -62,6 +64,45 @@ class TestExtractLineProfile(unittest.TestCase):
         distances, values = self.extract((10, 0), (10, 0))
         np.testing.assert_equal(distances, [0])
         np.testing.assert_equal(values, [0])
+        _, values = self.extract((10, 0), (10, 0), width=3)  # without a direction
+        np.testing.assert_equal(values, [0])
+
+    def test_width_axis_aligned(self):
+        distances, values = self.extract((10, 1), (16, 1), width=3)
+        np.testing.assert_allclose(distances, [0, 2, 4, 6])
+        np.testing.assert_allclose(values, self.image.mean(axis=0))
+        # the width is in pixels, regardless of their size
+        distances, values = self.extract((12, 0), (12, 2), width=3)
+        np.testing.assert_allclose(distances, [0, 1, 2])
+        np.testing.assert_allclose(values, self.image[:, :3].mean(axis=1))
+
+    def test_width_outside(self):
+        # rows above the image are ignored
+        _, values = self.extract((10, 0), (16, 0), width=3)
+        np.testing.assert_allclose(values, self.image[:2].mean(axis=0))
+        _, values = self.extract((10, 0), (16, 0), width=99)
+        np.testing.assert_allclose(values, self.image.mean(axis=0))
+        # the line itself is not on the image
+        distances, _ = self.extract((10, -1), (16, -1), width=3)
+        self.assertEqual(len(distances), 0)
+
+    def test_width_unknown(self):
+        image = self.image.copy()
+        image[0, 0] = np.nan
+        image[:, 1] = np.nan
+        _, values = extract_line_profile(
+            image, self.lsx, self.lsy, (10, 1), (16, 1), width=3
+        )
+        np.testing.assert_allclose(values, [6, np.nan, 6, 7])
+
+    def test_width_diagonal(self):
+        # square pixels; pixels in 5 steps perpendicular to the diagonal through (3, 3)
+        # are (2, 4), (2, 4), (3, 3), (4, 2), (4, 2): each has to be used once
+        image = np.random.RandomState(0).rand(7, 7)
+        ls = (0, 6, 7)
+        _, values = extract_line_profile(image, ls, ls, (0, 0), (6, 6), width=5)
+        expected = np.mean([image[2, 4], image[3, 3], image[4, 2]])
+        self.assertAlmostEqual(values[3], expected)
 
 
 class TestOWPolariton(WidgetTest):
@@ -280,6 +321,46 @@ class TestOWPolariton(WidgetTest):
         imageplot.update_attr()
         wait_for_image(self.widget)
         self.assert_profile(self.pixels(map_x=2), 5)
+
+    def test_averaging_width(self):
+        self.send_signal("Data", self.mosaic)
+        wait_for_image(self.widget)
+        line = self.widget.imageplot.line
+        self.assertTrue(line.band().isEmpty())
+
+        def expected(*rows):
+            rows = [self.pixels(map_y=r) for r in rows]
+            return np.mean([self.mosaic.X[r, 0] for r in rows], axis=0)[None, :]
+
+        # the line is in row 4
+        spin = self.widget.profile_width_spin
+        spin.setValue(3)
+        out = self.get_output("Line profile")
+        np.testing.assert_allclose(out.X, expected(3, 4, 5))
+        np.testing.assert_equal(self.widget.curveplot.data.X, out.X)
+
+        # the band is 3 pixels high and as long as the line
+        band = line.mapToParent(line.band()).boundingRect()
+        x, y = (np.unique(self.mosaic.get_column(n)) for n in ["map_x", "map_y"])
+        self.assertAlmostEqual(band.height(), 3 * (y[1] - y[0]), delta=0.01)
+        self.assertAlmostEqual(band.width(), x[-1] - x[0], delta=0.01)
+        self.assertAlmostEqual(band.center().y(), (y[0] + y[-1]) / 2, delta=0.01)
+        self.assertTrue(line.boundingRect().contains(line.band().boundingRect()))
+
+        # even numbers are changed to odd
+        spin.setValue(4)
+        self.assertEqual((self.widget.profile_width, spin.value()), (5, 5))
+        out = self.get_output("Line profile")
+        np.testing.assert_allclose(out.X, expected(2, 3, 4, 5, 6))
+
+        # the width is saved
+        settings = self.widget.settingsHandler.pack_data(self.widget)
+        widget = self.create_widget(OWPolariton, stored_settings=settings)
+        self.send_signal("Data", self.mosaic, widget=widget)
+        wait_for_image(widget)
+        saved = self.get_output("Line profile", widget=widget)
+        np.testing.assert_equal(saved.X, out.X)
+        self.assertFalse(widget.imageplot.line.band().isEmpty())
 
     def test_line_outside(self):
         self.send_signal("Data", self.mosaic)

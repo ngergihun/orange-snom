@@ -7,7 +7,8 @@ orangecontrib.spectroscopy.widgets. Parts marked with "New:" were written for th
 widget.
 """
 
-from AnyQt.QtCore import Qt
+from AnyQt.QtCore import QPointF, Qt
+from AnyQt.QtGui import QPolygonF
 from AnyQt.QtWidgets import QSplitter
 
 # AnyQt has to be imported before pyqtgraph: otherwise pyqtgraph chooses the Qt
@@ -26,6 +27,7 @@ from Orange.widgets import gui
 from Orange.widgets.settings import (
     ContextSetting,
     DomainContextHandler,
+    Setting,
     SettingProvider,
 )
 from Orange.widgets.utils.itemmodels import DomainModel
@@ -39,9 +41,27 @@ from orangecontrib.spectroscopy.widgets.owhyper import (
 )
 
 
+# New
+def pixel_size(ls):
+    """Pixel size from the (first, last, size) of the pixel centers on an axis."""
+    return (ls[1] - ls[0]) / (ls[2] - 1) if ls[2] > 1 else 1
+
+
+# New
+def perpendicular_step(start, end, size):
+    """A vector (x, y) that is perpendicular to the line and one pixel long.
+
+    All arguments are pairs (x, y) in image coordinates; size is the pixel size.
+    """
+    dx, dy = np.subtract(end, start)
+    normal = np.array([-dy, dx])
+    pixels = np.linalg.norm(normal / size)
+    return normal / pixels if pixels else np.zeros(2)
+
+
 # New: owhyper traces (ImageSelectionMixin.select_line) use all pixels touched by the
 # line, which are not equidistant. Here there is one value per pixel step.
-def extract_line_profile(image, lsx, lsy, start, end):
+def extract_line_profile(image, lsx, lsy, start, end, width=1):
     """Extract pixel values along a line.
 
     :param image: 2D array (rows are y, columns are x)
@@ -49,13 +69,12 @@ def extract_line_profile(image, lsx, lsy, start, end):
     :param lsy: (first, last, size) of the pixel centers on the y axis
     :param start: line start (x, y) in image coordinates
     :param end: line end (x, y) in image coordinates
+    :param width: number of pixels, perpendicular to the line, to average. It should
+        be odd so that the averaged pixels are symmetric around the line.
     :return: equidistant distances from the line start (in units of the image axes)
-        and values of the pixels there. Parts outside of the image are skipped.
+        and (averaged) values of the pixels there. Parts of the line outside of the
+        image are skipped. Averages ignore unknown values and pixels outside.
     """
-
-    def pixel_size(ls):
-        return (ls[1] - ls[0]) / (ls[2] - 1) if ls[2] > 1 else 1
-
     size = np.array([pixel_size(lsx), pixel_size(lsy)])
     first = np.array([lsx[0], lsy[0]])
     # the line connects centers of the pixels in which it starts and ends
@@ -66,12 +85,59 @@ def extract_line_profile(image, lsx, lsy, start, end):
     positions = np.linspace(start, end, steps + 1)
     distances = np.linspace(0, np.linalg.norm((end - start) * size), steps + 1)
 
-    cols, rows = np.rint(positions).astype(int).T
+    # parallel lines; the shape of cols and rows is (width, steps + 1)
+    offsets = np.arange(width) - (width - 1) / 2
+    step = perpendicular_step(start * size, end * size, size) / size
+    positions = positions + offsets[:, None, None] * step
+    cols, rows = np.moveaxis(np.rint(positions).astype(int), -1, 0)
+
     inside = (cols >= 0) & (cols < lsx[2]) & (rows >= 0) & (rows < lsy[2])
-    distances = distances[inside]
+    on_image = inside[width // 2]  # the line itself
+    distances = distances[on_image]
     if len(distances):
         distances = distances - distances[0]
-    return distances, image[rows[inside], cols[inside]]
+
+    values = np.full(cols.shape, np.nan)
+    values[inside] = image[rows[inside], cols[inside]]
+    # with sloped lines neighbouring offsets can hit the same pixel: use it once
+    repeated = (cols[1:] == cols[:-1]) & (rows[1:] == rows[:-1])
+    values[1:][repeated] = np.nan
+    known = ~np.isnan(values)
+    with np.errstate(invalid="ignore"):  # no known values
+        means = np.where(known, values, 0).sum(axis=0) / known.sum(axis=0)
+    return distances, means[on_image]
+
+
+# New
+class AveragingLineROI(pg.LineSegmentROI):
+    """An editable line that also shows the band of averaged pixels."""
+
+    width = 1  # in pixels
+    pixel_size = (1, 1)
+
+    def set_averaging(self, width, size):
+        self.prepareGeometryChange()
+        self.width = width
+        self.pixel_size = size
+        self.update()
+
+    def band(self):
+        """Polygon of the averaged area; empty if there is no averaging."""
+        if self.width <= 1:
+            return QPolygonF()
+        start, end = [(p.x(), p.y()) for p in self.listPoints()]
+        half = perpendicular_step(start, end, self.pixel_size) * self.width / 2
+        corners = [start + half, end + half, end - half, start - half]
+        return QPolygonF([QPointF(x, y) for x, y in corners])
+
+    def boundingRect(self):
+        return super().boundingRect().united(self.band().boundingRect())
+
+    def paint(self, p, *args):
+        p.setPen(pg.mkPen(255, 0, 0, 180))
+        p.setBrush(pg.mkBrush(255, 0, 0, 60))
+        p.drawPolygon(self.band())
+        super().paint(p, *args)
 
 
 class PolaritonImagePlot(BasicImagePlot):
@@ -88,7 +154,7 @@ class PolaritonImagePlot(BasicImagePlot):
 
         # New: the line of the line profile. It can be edited by dragging its ends or
         # moved as a whole.
-        self.line = pg.LineSegmentROI(
+        self.line = AveragingLineROI(
             [(0, 0), (1, 1)],
             pen=pg.mkPen("r", width=2),
             hoverPen=pg.mkPen("y", width=2),
@@ -100,6 +166,7 @@ class PolaritonImagePlot(BasicImagePlot):
         self.line.setZValue(1e6)  # above the image
         self.line.hide()
         self.line_grid = None  # image grid for which the line was placed
+        self.profile_width = 1  # pixels to average
         self.plot.addItem(self.line, ignoreBounds=True)
         self.image_updated.connect(self.init_line)
 
@@ -120,11 +187,19 @@ class PolaritonImagePlot(BasicImagePlot):
         if not has_image or grid == self.line_grid:
             return
         self.line_grid = grid
+        self.set_profile_width(self.profile_width)  # pixel size could change
         x1, x2, columns = self.lsx
         y1, y2, _ = self.lsy
         if columns > 1:  # horizontal, through the middle of the image
             y1 = y2 = (y1 + y2) / 2
         self.set_line((x1, y1), (x2, y2))
+
+    # New
+    def set_profile_width(self, width):
+        self.profile_width = width
+        if self.lsx and self.lsy:
+            size = (pixel_size(self.lsx), pixel_size(self.lsy))
+            self.line.set_averaging(width, size)
 
     # New
     def set_line(self, start, end):
@@ -146,7 +221,9 @@ class PolaritonImagePlot(BasicImagePlot):
         if not self.lsx or not self.lsy:
             return None
         image = self.img.image[:, :, 0]
-        return extract_line_profile(image, self.lsx, self.lsy, *self.line_ends())
+        return extract_line_profile(
+            image, self.lsx, self.lsy, *self.line_ends(), width=self.profile_width
+        )
 
 
 class ProfilePlot(CurvePlotHyper):
@@ -181,6 +258,8 @@ class OWPolariton(OWWidget):
     # Source: owoverlay.OWOverlay (image values always come from a single feature)
     value_type = 1  # read by BasicImagePlot; 1 means "Use feature" in OWHyper
     attr_value = ContextSetting(None)
+
+    profile_width = Setting(1)  # New: number of averaged pixels, always odd
 
     # Source: owhyper.OWHyper; BasicImagePlot expects these messages in its parent
     class Warning(OWWidget.Warning):
@@ -242,6 +321,26 @@ class OWPolariton(OWWidget):
 
         # Source: owhyper.OWHyper.__init__ (image plot settings in the control area)
         imagebox.layout().addWidget(self.imageplot.axes_settings_box)
+
+        # New
+        profilebox = gui.widgetBox(self.controlArea, "Line profile")
+        self.profile_width_spin = gui.spin(
+            profilebox,
+            self,
+            "profile_width",
+            minv=1,
+            maxv=999,
+            step=2,
+            label="Averaging width:",
+            tooltip="Number of pixels perpendicular to the line to average. "
+            "It is odd so that they are symmetric around the line.",
+            callback=self.update_profile_width,
+        )
+        self.profile_width_spin.setSuffix(" px")
+        # wait until the whole number is typed
+        self.profile_width_spin.setKeyboardTracking(False)
+        self.imageplot.set_profile_width(self.profile_width)
+
         colorsbox = gui.widgetBox(self.controlArea, "Image colors")
         colorsbox.layout().addWidget(self.imageplot.color_settings_box)
 
@@ -303,6 +402,14 @@ class OWPolariton(OWWidget):
         )
         out.name = "Line profile"
         return out
+
+    # New
+    def update_profile_width(self):
+        if self.profile_width % 2 == 0:  # even numbers can be typed
+            self.profile_width += 1
+        self.imageplot.set_profile_width(self.profile_width)
+        self.plot_line_profile()
+        self.output_line_profile()
 
     # New
     def plot_line_profile(self):
